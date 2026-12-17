@@ -31,6 +31,10 @@ class F030PipelineTest(unittest.TestCase):
             problems.append("release 缺 goarch: arm64 (cfdoh linux/arm64)")
         if "goos: windows" not in text:
             problems.append("release 缺 goos: windows (cfhost windows/amd64)")
+        if "component: cfpush" in text:
+            problems.append("release 不应再产出 cfpush 产物 (已合并进 cfhost)")
+        if "deploy/cfhost-config.json" not in text or '"$OUT/config.json"' not in text:
+            problems.append("cfhost 发布包须包含 config.json (从 deploy/cfhost-config.json 复制)")
         if "sha256sum" not in text or "SHA256SUMS" not in text:
             problems.append("release 缺 sha256 校验和步 (sha256sum → SHA256SUMS)")
         if "ghcr.io" not in text or "push: true" not in text:

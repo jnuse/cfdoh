@@ -13,11 +13,9 @@ var allEnvKeys = []string{
 	"CFHOST_CONCURRENCY", "CFHOST_TIMEOUT_MS", "CFHOST_ROUNDS",
 	"CFHOST_HYSTERESIS", "CFHOST_FAILOVER_ROUNDS", "CFHOST_INTERVAL_MIN",
 	"CFHOST_HOSTS_PATH", "CFHOST_STATE_PATH", "CFHOST_CANDIDATE_LIMIT",
-	"CFHOST_HTTP_VERIFY",
+	"CFHOST_HTTP_VERIFY", "CFHOST_HOSTS_IPS",
 }
 
-// clearEnv neutralizes every CFHOST_* variable and points the default config
-// search at an empty XDG dir so tests never pick up real user config.
 func clearEnv(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -30,396 +28,204 @@ func clearEnv(t *testing.T) string {
 
 func writeConfigFile(t *testing.T, body string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "cfhost.json")
+	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
-func TestLoadConfigFileAndEnvPrecedence(t *testing.T) {
+func loadWithConfig(t *testing.T, body string) *Config {
+	t.Helper()
 	clearEnv(t)
-	path := writeConfigFile(t, `{
-		"managed_domains": ["a.example.com"],
-		"sources": ["list:1.1.1.1"],
-		"concurrency": 4,
-		"timeout_ms": 1500,
-		"hysteresis": 0.3,
-		"interval_min": 15
-	}`)
+	path := writeConfigFile(t, body)
 	t.Setenv("CFHOST_CONFIG", path)
-	t.Setenv("CFHOST_CONCURRENCY", "16")
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "b.example.com,c.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.0.0.1;pool:https://x.invalid\ndomain:d.example.com")
-
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	// File values load.
-	if cfg.Timeout != 1500 || cfg.Hysteresis != 0.3 || cfg.Interval != 15*time.Minute {
-		t.Fatalf("file values not applied: %+v", cfg)
+	return cfg
+}
+
+func TestLoadConfigMinimalDefaults(t *testing.T) {
+	cfg := loadWithConfig(t, `{}`)
+	if cfg.Schedule.Mode != "interval" || cfg.Schedule.IntervalMin != 60 {
+		t.Fatalf("schedule defaults wrong: %+v", cfg.Schedule)
 	}
-	// Env wins over file.
-	if cfg.Concurrency != 16 {
-		t.Fatalf("env concurrency should win, got %d", cfg.Concurrency)
+	if cfg.Hosts.Enabled || cfg.Push.Enabled {
+		t.Fatalf("features must default off: %+v %+v", cfg.Hosts, cfg.Push)
 	}
-	if strings.Join(cfg.ManagedDomains, ",") != "b.example.com,c.example.com" {
-		t.Fatalf("env managed domains wrong: %v", cfg.ManagedDomains)
+	if cfg.Push.Source != "cfhost" || cfg.Push.TTL != 86400 {
+		t.Fatalf("push defaults wrong: %+v", cfg.Push)
 	}
-	if len(cfg.Sources) != 3 {
-		t.Fatalf("env sources (semicolon/newline separated) wrong: %v", cfg.Sources)
+	if cfg.HostsPath != defaultHostsPath() {
+		t.Fatalf("hosts path = %q, want system default %q", cfg.HostsPath, defaultHostsPath())
+	}
+	if filepath.Base(cfg.StatePath) != "cfhost-state.json" {
+		t.Fatalf("state path = %q", cfg.StatePath)
+	}
+	if cfg.Schedule.Interval() != time.Hour {
+		t.Fatalf("interval duration = %v", cfg.Schedule.Interval())
 	}
 }
 
-func TestLoadConfigExplicitPathMissing(t *testing.T) {
+func TestLoadConfigFullAndNormalization(t *testing.T) {
+	cfg := loadWithConfig(t, `{
+		"schedule": {"mode": "times", "times": ["20:00", "08:00", "08:00"]},
+		"ipv4": {"sources": [
+			{"type": "file", "path": "v4.txt", "limit": 2},
+			{"type": "pool", "url": "https://example.com/pools", "limit": 3},
+			{"type": "domains", "domains": ["a.example.com."], "limit": 1},
+			{"type": "list", "ips": ["1.2.3.4"], "limit": 1}
+		]},
+		"ipv6": {"sources": [
+			{"type": "pool", "url": "https://example.com/pools", "isp": "Chinanet", "limit": 2}
+		]},
+		"hosts": {"enabled": true, "domains": ["doh.example.com."]},
+		"push": {
+			"enabled": true,
+			"url": "https://cf.example.com/admin/preferred",
+			"token": "secret",
+			"cfhub": false,
+			"isps": ["national", "isp:Chinanet", "chinanet"]
+		}
+	}`)
+	if cfg.Schedule.Mode != "times" || strings.Join(cfg.Schedule.Times, ",") != "08:00,20:00" {
+		t.Fatalf("times normalization wrong: %+v", cfg.Schedule)
+	}
+	if len(cfg.IPv4.Sources) != 4 || cfg.IPv4.Sources[1].ISP != "national" {
+		t.Fatalf("ipv4 sources wrong: %+v", cfg.IPv4.Sources)
+	}
+	if cfg.IPv4.Sources[2].Domains[0] != "a.example.com" {
+		t.Fatalf("domain not normalized: %+v", cfg.IPv4.Sources[2])
+	}
+	if cfg.IPv6.Sources[0].ISP != "chinanet" {
+		t.Fatalf("isp not normalized: %+v", cfg.IPv6.Sources[0])
+	}
+	if !cfg.Hosts.Enabled || cfg.Hosts.Domains[0] != "doh.example.com" {
+		t.Fatalf("hosts config wrong: %+v", cfg.Hosts)
+	}
+	if len(cfg.Push.ISPs) != 2 || cfg.Push.ISPs[0] != "national" || cfg.Push.ISPs[1] != "chinanet" {
+		t.Fatalf("isps normalization wrong: %+v", cfg.Push.ISPs)
+	}
+	if cfg.Push.CFHub == nil || *cfg.Push.CFHub {
+		t.Fatalf("cfhub false must be preserved: %+v", cfg.Push.CFHub)
+	}
+}
+
+func TestLoadConfigUnknownLegacyFieldsRejected(t *testing.T) {
+	clearEnv(t)
+	cases := []string{
+		`{"managed_domains":["a.example.com"]}`,
+		`{"sources":["list:1.1.1.1"]}`,
+		`{"hysteresis":0.2}`,
+		`{"hosts":{"enabled":false,"path":"x"}}`,
+		`{"hosts_ips":3}`,
+		`{"DNS1":"https://dns.alidns.com/dns-query"}`,
+		`{"schedule":{"mode":"interval","interval_min":1,"unknown":true}}`,
+		`{"ConfigPath":"x"}`,
+		`{"hosts_path":"x"}`,
+	}
+	for _, body := range cases {
+		path := writeConfigFile(t, body)
+		t.Setenv("CFHOST_CONFIG", path)
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Fatalf("body %s: want unknown field error, got %v", body, err)
+		}
+	}
+}
+
+func TestLoadConfigMissingAndMalformed(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("CFHOST_CONFIG", filepath.Join(t.TempDir(), "absent.json"))
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("explicit missing config path should error")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "read config") {
+		t.Fatalf("missing config should error, got %v", err)
 	}
-}
-
-func TestLoadConfigDefaults(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	if cfg.Concurrency != 8 || cfg.Timeout != 2000 || cfg.Rounds != 3 ||
-		cfg.Hysteresis != 0.2 || cfg.FailoverRounds != 3 || cfg.Interval != 60*time.Minute ||
-		cfg.CandidateLimit != 256 || cfg.HostsIPs != 3 || !cfg.HTTPVerify {
-		t.Fatalf("defaults wrong: %+v", cfg)
-	}
-	if cfg.HostsPath != "/etc/hosts" {
-		t.Fatalf("linux default hosts path wrong: %s", cfg.HostsPath)
-	}
-	if !strings.HasSuffix(cfg.StatePath, "cfhost-state.json") {
-		t.Fatalf("default state path wrong: %s", cfg.StatePath)
-	}
-}
-
-func TestLoadConfigHTTPVerifyThreeStates(t *testing.T) {
-	base := func() {
-		clearEnv(t)
-		t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-		t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-	}
-
-	// State 1: default is on.
-	base()
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.HTTPVerify {
-		t.Fatal("http_verify must default to true")
-	}
-
-	// State 2: explicit false in the file disables it.
-	base()
-	t.Setenv("CFHOST_CONFIG", writeConfigFile(t,
-		`{"managed_domains":["a.example.com"],"sources":["list:1.1.1.1"],"http_verify":false}`))
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.HTTPVerify {
-		t.Fatal("file http_verify=false must disable verification")
-	}
-
-	// File true keeps it on (zero-value regression guard for the pointer).
-	base()
-	t.Setenv("CFHOST_CONFIG", writeConfigFile(t,
-		`{"managed_domains":["a.example.com"],"sources":["list:1.1.1.1"],"http_verify":true}`))
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.HTTPVerify {
-		t.Fatal("file http_verify=true must keep verification on")
-	}
-
-	// State 3: explicit false via the environment disables it (env wins
-	// over a file that explicitly enables it and over the default).
-	t.Setenv("CFHOST_HTTP_VERIFY", "false")
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.HTTPVerify {
-		t.Fatal("CFHOST_HTTP_VERIFY=false must disable verification")
-	}
-}
-
-func TestLoadConfigRequiredFields(t *testing.T) {
-	clearEnv(t)
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("missing managed_domains and sources should error")
-	}
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("missing sources should error")
-	}
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-	if _, err := LoadConfig(); err != nil {
-		t.Fatalf("minimal config should load: %v", err)
-	}
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "bad..domain")
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("invalid domain syntax should error")
-	}
-}
-
-func TestLoadConfigClamps(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-
-	cases := []struct {
-		key  string
-		val  string
-		want int
-	}{
-		{"CFHOST_CONCURRENCY", "0", 1},
-		{"CFHOST_CONCURRENCY", "100", 64},
-		{"CFHOST_TIMEOUT_MS", "10", 250},
-		{"CFHOST_TIMEOUT_MS", "99999", 10000},
-		{"CFHOST_ROUNDS", "0", 1},
-		{"CFHOST_ROUNDS", "99", 10},
-		{"CFHOST_FAILOVER_ROUNDS", "0", 1},
-		{"CFHOST_FAILOVER_ROUNDS", "1000", 100},
-		{"CFHOST_CANDIDATE_LIMIT", "-5", 256},
-	}
-	for _, c := range cases {
-		clearEnv(t)
-		t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-		t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-		t.Setenv(c.key, c.val)
-		cfg, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("%s=%s: %v", c.key, c.val, err)
-		}
-		var got int
-		switch c.key {
-		case "CFHOST_CONCURRENCY":
-			got = cfg.Concurrency
-		case "CFHOST_TIMEOUT_MS":
-			got = cfg.Timeout
-		case "CFHOST_ROUNDS":
-			got = cfg.Rounds
-		case "CFHOST_FAILOVER_ROUNDS":
-			got = cfg.FailoverRounds
-		case "CFHOST_CANDIDATE_LIMIT":
-			got = cfg.CandidateLimit
-		}
-		if got != c.want {
-			t.Errorf("%s=%s: got %d want %d", c.key, c.val, got, c.want)
-		}
-	}
-
-	// Hysteresis and interval clamps.
-	clearEnv(t)
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-	t.Setenv("CFHOST_HYSTERESIS", "0.95")
-	t.Setenv("CFHOST_INTERVAL_MIN", "0")
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Hysteresis != 0.9 {
-		t.Errorf("hysteresis clamp: got %v want 0.9", cfg.Hysteresis)
-	}
-	if cfg.Interval != time.Minute {
-		t.Errorf("interval clamp: got %v want 1m", cfg.Interval)
-	}
-
-	clearEnv(t)
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-	t.Setenv("CFHOST_INTERVAL_MIN", "99999")
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Interval != 24*time.Hour {
-		t.Errorf("interval clamp: got %v want 24h", cfg.Interval)
-	}
-}
-
-func TestLoadConfigNormalizesManagedDomains(t *testing.T) {
-	clearEnv(t)
-	// Whitespace and trailing dots come from the JSON file path (the env
-	// path already trims via splitCSV); stored values must be the normalized
-	// form so probe SNI and hosts rendering never see raw input.
-	cfgFile := writeConfigFile(t,
-		`{"managed_domains":[" a.example.com ","b.example.com.","c.example.com"],"sources":["list:1.1.1.1"]}`)
-	t.Setenv("CFHOST_CONFIG", cfgFile)
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	if strings.Join(cfg.ManagedDomains, "|") != "a.example.com|b.example.com|c.example.com" {
-		t.Fatalf("managed domains not normalized on store: %q", cfg.ManagedDomains)
-	}
-
-	// A domain that is nothing but whitespace and a dot is still invalid.
-	clearEnv(t)
-	cfgFile = writeConfigFile(t,
-		`{"managed_domains":[" . "],"sources":["list:1.1.1.1"]}`)
-	t.Setenv("CFHOST_CONFIG", cfgFile)
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("dot-only domain must still be rejected")
-	}
-}
-
-func TestValidDomain(t *testing.T) {
-	cases := []struct {
-		in   string
-		want bool
-	}{
-		{"a.example.com", true},
-		{"A.EXAMPLE.COM", true},
-		{"example.com.", true},
-		{"x-y.example.com", true},
-		{"localhost", true},
-		{"", false},
-		{"..", false},
-		{"a..b.com", false},
-		{"-a.com", false},
-		{"a-.com", false},
-		{"a_b.com", false},
-		{strings.Repeat("a", 64) + ".com", false},
-		{strings.Repeat("a", 250) + ".com", false},
-	}
-	for _, c := range cases {
-		if got := validDomain(c.in); got != c.want {
-			t.Errorf("validDomain(%q) = %v want %v", c.in, got, c.want)
-		}
-	}
-}
-
-func TestDefaultConfigPathNextToExecutable(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(filepath.Dir(exe), "cfhost.json")
-	if got := defaultConfigPath(); got != want {
-		t.Fatalf("default config path = %s, want %s (executable directory)", got, want)
-	}
-}
-
-func TestStateLockLogFollowConfigDir(t *testing.T) {
-	// explicit CFHOST_CONFIG in a temp dir, no CFHOST_STATE_PATH:
-	// state defaults next to the config file
-	clearEnv(t)
-	cfgFile := writeConfigFile(t,
-		`{"managed_domains":["a.example.com"],"sources":["list:1.0.0.1"]}`)
-	t.Setenv("CFHOST_CONFIG", cfgFile)
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Dir(cfgFile)
-	if want := filepath.Join(dir, "cfhost-state.json"); cfg.StatePath != want {
-		t.Fatalf("state path = %s, want %s (config directory)", cfg.StatePath, want)
-	}
-	// lock and log derive from the state directory, so they follow too
-	if got, want := lockPathFor(cfg.StatePath), filepath.Join(dir, "cfhost.lock"); got != want {
-		t.Fatalf("lock path = %s, want %s", got, want)
-	}
-	if got, want := stateDirOf(cfg.StatePath), dir; got != want {
-		t.Fatalf("log directory = %s, want %s", got, want)
-	}
-}
-
-func TestHostsIPsClampAndEnv(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("CFHOST_MANAGED_DOMAINS", "a.example.com")
-	t.Setenv("CFHOST_SOURCES", "list:1.1.1.1")
-
-	t.Setenv("CFHOST_HOSTS_IPS", "99")
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.HostsIPs != 8 {
-		t.Fatalf("hosts_ips above max must clamp to 8, got %d", cfg.HostsIPs)
-	}
-	t.Setenv("CFHOST_HOSTS_IPS", "0")
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.HostsIPs != 1 {
-		t.Fatalf("hosts_ips below min must clamp to 1, got %d", cfg.HostsIPs)
-	}
-	t.Setenv("CFHOST_HOSTS_IPS", "4")
-	cfg, err = LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.HostsIPs != 4 {
-		t.Fatalf("in-range hosts_ips must pass through, got %d", cfg.HostsIPs)
-	}
-}
-
-func TestHTTPSDomainsConfig(t *testing.T) {
-	clearEnv(t)
-	path := writeConfigFile(t, `{"managed_domains":["probe.example.com"],"sources":["list:1.1.1.1"],"https":[" site.example.com. ","other.example.com"]}`)
-	t.Setenv("CFHOST_CONFIG", path)
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(cfg.HTTPS, ","); got != "site.example.com,other.example.com" {
-		t.Fatalf("https domains = %q", got)
-	}
-	if got := strings.Join(cfg.probeOptions().https, ","); got != "site.example.com,other.example.com" {
-		t.Fatalf("probe https domains = %q", got)
-	}
-	path = writeConfigFile(t, `{"managed_domains":["probe.example.com"],"sources":["list:1.1.1.1"],"https":["https://example.com/"]}`)
+	path := writeConfigFile(t, `{`)
 	t.Setenv("CFHOST_CONFIG", path)
 	if _, err := LoadConfig(); err == nil {
-		t.Fatal("URL must be rejected; https entries are domains")
+		t.Fatal("malformed json should error")
+	}
+	path = writeConfigFile(t, `{}{}`)
+	t.Setenv("CFHOST_CONFIG", path)
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("trailing json should error")
 	}
 }
 
-func TestDoHEndpointConfig(t *testing.T) {
-	clearEnv(t)
-	for _, tc := range []struct {
-		name, fields, dns1, dns2 string
-		bad                      bool
+func TestLoadConfigValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
 	}{
-		{"defaults", "", managedDNSAliEndpoint, managedDNSCloudflareEndpoint, false},
-		{"override both", `,"DNS1":"https://one.example/dns-query","DNS2":"https://two.example/dns-query"`, "https://one.example/dns-query", "https://two.example/dns-query", false},
-		{"override primary", `,"DNS1":"https://one.example/dns-query"`, "https://one.example/dns-query", managedDNSCloudflareEndpoint, false},
-		{"insecure", `,"DNS1":"http://one.example/dns-query"`, "", "", true},
-		{"empty", `,"DNS2":""`, "", "", true},
-		{"missing host", `,"DNS1":"https:///dns-query"`, "", "", true},
-		{"credentials", `,"DNS1":"https://user:pass@one.example/dns-query"`, "", "", true},
-	} {
+		{"bad schedule mode", `{"schedule":{"mode":"cron"}}`, "schedule.mode"},
+		{"times empty", `{"schedule":{"mode":"times"}}`, "schedule.times"},
+		{"times invalid", `{"schedule":{"mode":"times","times":["25:00"]}}`, "schedule.times"},
+		{"missing limit", `{"ipv4":{"sources":[{"type":"list","ips":["1.2.3.4"]}]}}`, "limit"},
+		{"limit too big", `{"ipv4":{"sources":[{"type":"list","ips":["1.2.3.4"],"limit":300}]}}`, "limit"},
+		{"unknown type", `{"ipv4":{"sources":[{"type":"api","limit":1}]}}`, "unknown source type"},
+		{"file missing path", `{"ipv4":{"sources":[{"type":"file","limit":1}]}}`, "path is required"},
+		{"pool non-https", `{"ipv4":{"sources":[{"type":"pool","url":"http://x.example.com","limit":1}]}}`, "HTTPS"},
+		{"pool bad isp", `{"ipv4":{"sources":[{"type":"pool","url":"https://x.example.com","isp":"bad_isp","limit":1}]}}`, "invalid isp"},
+		{"domains empty", `{"ipv4":{"sources":[{"type":"domains","domains":[],"limit":1}]}}`, "domains is required"},
+		{"domains invalid", `{"ipv6":{"sources":[{"type":"domains","domains":["bad_domain"],"limit":1}]}}`, "invalid domain"},
+		{"list empty", `{"ipv4":{"sources":[{"type":"list","ips":[],"limit":1}]}}`, "ips is required"},
+		{"list invalid ip", `{"ipv4":{"sources":[{"type":"list","ips":["not-ip"],"limit":1}]}}`, "invalid ip"},
+		{"hosts enabled no domains", `{"hosts":{"enabled":true}}`, "hosts.domains is required"},
+		{"hosts invalid domain", `{"hosts":{"enabled":true,"domains":["bad_domain"]}}`, "invalid domain"},
+		{"push missing url", `{"push":{"enabled":true,"token":"t","isps":["national"]}}`, "push.url is required"},
+		{"push bad url", `{"push":{"enabled":true,"url":"ftp://x","token":"t","isps":["national"]}}`, "push.url"},
+		{"push missing token", `{"push":{"enabled":true,"url":"https://x","isps":["national"]}}`, "push.token is required"},
+		{"push missing isps", `{"push":{"enabled":true,"url":"https://x","token":"t"}}`, "push.isps is required"},
+		{"push bad isp", `{"push":{"enabled":true,"url":"https://x","token":"t","isps":["bad_isp"]}}`, "invalid isp"},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := writeConfigFile(t, `{"managed_domains":["probe.example.com"],"sources":["list:1.1.1.1"]`+tc.fields+`}`)
+			clearEnv(t)
+			path := writeConfigFile(t, tc.body)
 			t.Setenv("CFHOST_CONFIG", path)
-			cfg, err := LoadConfig()
-			if tc.bad {
-				if err == nil {
-					t.Fatal("invalid endpoint accepted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cfg.DNS1 != tc.dns1 || cfg.DNS2 != tc.dns2 {
-				t.Fatalf("endpoints = %q, %q", cfg.DNS1, cfg.DNS2)
+			_, err := LoadConfig()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestLoadConfigClampsAndCfhubThreeStates(t *testing.T) {
+	cfg := loadWithConfig(t, `{"schedule":{"mode":"interval","interval_min":99999},"push":{"enabled":false,"ttl":5}}`)
+	if cfg.Schedule.IntervalMin != 1440 {
+		t.Fatalf("interval should clamp to 1440, got %d", cfg.Schedule.IntervalMin)
+	}
+	if cfg.Push.TTL != 60 {
+		t.Fatalf("ttl should clamp to 60, got %d", cfg.Push.TTL)
+	}
+	cfg = loadWithConfig(t, `{"schedule":{"mode":"interval","interval_min":-3},"push":{"enabled":false,"ttl":999999}}`)
+	if cfg.Schedule.IntervalMin != 1 {
+		t.Fatalf("interval should clamp to 1, got %d", cfg.Schedule.IntervalMin)
+	}
+	if cfg.Push.TTL != 86400 {
+		t.Fatalf("ttl should clamp to 86400, got %d", cfg.Push.TTL)
+	}
+	cfg = loadWithConfig(t, `{"push":{"enabled":false,"cfhub":true}}`)
+	if cfg.Push.CFHub == nil || !*cfg.Push.CFHub {
+		t.Fatal("cfhub true pointer lost")
+	}
+	cfg = loadWithConfig(t, `{"push":{"enabled":false}}`)
+	if cfg.Push.CFHub != nil {
+		t.Fatal("omitted cfhub must stay nil")
+	}
+}
+
+func TestDeployTemplateValid(t *testing.T) {
+	clearEnv(t)
+	template := filepath.Join("..", "..", "deploy", "cfhost-config.json")
+	cfg, err := loadConfigFile(template)
+	if err != nil {
+		t.Fatalf("deploy template invalid: %v", err)
+	}
+	if cfg.Hosts.Enabled || cfg.Push.Enabled {
+		t.Fatal("template features should default off")
 	}
 }

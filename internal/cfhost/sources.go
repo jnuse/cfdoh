@@ -11,31 +11,19 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
-
-// Candidate source forms (pinned by the task spec):
-//
-//	pool:<url>[#<isp>]  public pool API (cfhub-shaped JSON: top-level
-//	                     {"pools":[{isp,family,ips:[{ip}],published}]})
-//	domain:<name>       system DNS A lookup for <name>
-//	list:<ip,ip,...>    static list
-//	https://...         generic remote API: one IP per line, or a JSON string array
-//
-// Remote sources only accept https and verify system roots. A failing source
-// is logged and skipped; when every source fails callers fall back to the
-// previous candidate set from the state file.
 
 const (
 	fetchTimeout   = 10 * time.Second
 	fetchLimitByte = 2 << 20 // 2MiB response cap per source
 )
 
-// refuseDowngradeRedirect is the http.Client redirect policy for remote
-// sources: https-to-https redirects are followed (bounded like the default
-// client at 10 hops), but any redirect that would leave https — e.g. a
-// downgraded http target — is refused so fetching never moves off TLS.
+// refuseDowngradeRedirect follows only https-to-https redirects (max 10),
+// refusing any downgrade away from TLS.
 func refuseDowngradeRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -46,58 +34,116 @@ func refuseDowngradeRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// fetcher bundles the injectable dependencies of candidate fetching.
+// fetcher bundles injectable dependencies for source fetching. Tests replace
+// lookup/client to run offline.
 type fetcher struct {
-	client       *http.Client
-	resolver     *net.Resolver
-	dohEndpoints [2]string
+	client *http.Client
+	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
 var defaultFetcher = &fetcher{
-	client:       &http.Client{Timeout: fetchTimeout, CheckRedirect: refuseDowngradeRedirect},
-	resolver:     net.DefaultResolver,
-	dohEndpoints: [2]string{managedDNSAliEndpoint, managedDNSCloudflareEndpoint},
+	client: &http.Client{Timeout: fetchTimeout, CheckRedirect: refuseDowngradeRedirect},
+	lookup: net.DefaultResolver.LookupNetIP,
 }
 
-type sourceSpec struct {
-	kind string // "pool" | "domain" | "list" | "api"
-	rest string // raw remainder (domain, list body, full URL)
-	url  string // pool URL only
-	isp  string // pool isp filter ("" -> national)
-}
-
-// parseSource recognizes the four source forms. Unknown or malformed sources
-// are rejected (the caller skips them).
-func parseSource(s string) (sourceSpec, bool) {
-	s = strings.TrimSpace(s)
-	switch {
-	case strings.HasPrefix(s, "pool:"):
-		rest := strings.TrimPrefix(s, "pool:")
-		rawURL, isp, _ := strings.Cut(rest, "#")
-		rawURL = strings.TrimSpace(rawURL)
-		isp = strings.TrimSpace(isp)
-		if rawURL == "" {
-			return sourceSpec{}, false
-		}
-		return sourceSpec{kind: "pool", url: rawURL, isp: isp}, true
-	case strings.HasPrefix(s, "domain:"):
-		d := strings.TrimSpace(strings.TrimPrefix(s, "domain:"))
-		if !validDomain(d) {
-			return sourceSpec{}, false
-		}
-		return sourceSpec{kind: "domain", rest: d}, true
-	case strings.HasPrefix(s, "list:"):
-		return sourceSpec{kind: "list", rest: strings.TrimPrefix(s, "list:")}, true
-	case strings.HasPrefix(s, "https://"):
-		return sourceSpec{kind: "api", rest: s}, true
+// fetchFamily pulls all configured sources for one address family (4 or 6).
+// Each source filters to that family and public unicast addresses, dedupes
+// within itself and keeps at most its Limit; results are then concatenated
+// in source order with first-seen cross-source deduplication.
+func fetchFamily(ctx context.Context, cfg *Config, family int, f *fetcher) []netip.Addr {
+	if f == nil {
+		f = defaultFetcher
 	}
-	return sourceSpec{}, false
+	fc := &cfg.IPv4
+	if family == 6 {
+		fc = &cfg.IPv6
+	}
+	var result []netip.Addr
+	seen := map[netip.Addr]bool{}
+	for i, src := range fc.Sources {
+		addrs, err := fetchSourceConfig(ctx, cfg, family, src, f)
+		if err != nil {
+			slog.Warn("cfhost: source failed", "family", family, "index", i, "type", src.Type, "error", err.Error())
+			continue
+		}
+		kept := filterLimited(addrs, family, src.Limit)
+		if len(kept) == 0 {
+			slog.Warn("cfhost: source yielded no usable addresses", "family", family, "index", i, "type", src.Type)
+			continue
+		}
+		for _, a := range kept {
+			if seen[a] {
+				continue
+			}
+			seen[a] = true
+			result = append(result, a)
+		}
+	}
+	return result
 }
 
-// poolFeedDoc mirrors the public pool API JSON (cfhub shape): a top-level
-// object wrapping pools; each pool carries its addresses nested in
-// ips[].ip. Same shape as hubfeed's feedDoc (the server-side consumer of
-// the same endpoint).
+// filterLimited applies family filtering, public-unicast filtering, in-source
+// first-seen deduplication and the per-source limit.
+func filterLimited(addrs []netip.Addr, family, limit int) []netip.Addr {
+	seen := map[netip.Addr]bool{}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if !a.IsValid() {
+			continue
+		}
+		a = a.Unmap()
+		if (family == 4 && !a.Is4()) || (family == 6 && !a.Is6()) {
+			continue
+		}
+		if !publicUnicast(a) {
+			continue
+		}
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func fetchSourceConfig(ctx context.Context, cfg *Config, family int, src SourceConfig, f *fetcher) ([]netip.Addr, error) {
+	switch src.Type {
+	case "file":
+		return fetchFromFile(cfg.ConfigPath, src.Path)
+	case "pool":
+		return fetchFromPool(ctx, f, src.URL, src.ISP)
+	case "domains":
+		return fetchFromDomains(ctx, f, family, src.Domains)
+	case "list":
+		return parseIPList(strings.Join(src.IPs, ",")), nil
+	default:
+		return nil, fmt.Errorf("unknown source type %q", src.Type)
+	}
+}
+
+func fetchFromFile(configPath, path string) ([]netip.Addr, error) {
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(filepath.Dir(configPath), path)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if strings.HasPrefix(trimmed, "[") {
+		var items []string
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, fmt.Errorf("ip list json: %w", err)
+		}
+		return parseIPList(strings.Join(items, ",")), nil
+	}
+	return parseIPText(string(body)), nil
+}
+
 type poolFeedDoc struct {
 	Pools []poolFeedEntry `json:"pools"`
 }
@@ -113,159 +159,6 @@ type feedIP struct {
 	IP string `json:"ip"`
 }
 
-// fetchCandidates pulls configured sources, keeps only public unicast
-// addresses, deduplicates in first-seen order and truncates to limit. The
-// second return value reports whether no source yielded a usable address.
-func fetchCandidates(ctx context.Context, sources []string, f *fetcher, limit int) ([]netip.Addr, bool) {
-	candidates, sourceOK := fetchConfiguredCandidates(ctx, sources, f)
-	candidates = mergeCandidateSets(candidates, nil, limit)
-	return candidates, !sourceOK
-}
-
-// fetchCandidatesWithManagedDomains merges configured sources with the
-// independently resolved A/AAAA answers for every managed domain.
-func fetchCandidatesWithManagedDomains(ctx context.Context, sources, managedDomains []string, f *fetcher, limit, concurrency int) ([]netip.Addr, bool) {
-	configured, sourceOK := fetchConfiguredCandidates(ctx, sources, f)
-	managed := fetchManagedDomainCandidates(ctx, managedDomains, f, concurrency)
-	candidates := mergeCandidateSets(configured, managed, limit)
-	return candidates, !sourceOK && len(managed) == 0
-}
-
-// fetchConfiguredCandidates preserves source order while filtering and
-// deduplicating addresses. It intentionally does not apply the global limit:
-// managed-domain answers need to reserve capacity before the source tail is
-// truncated.
-func fetchConfiguredCandidates(ctx context.Context, sources []string, f *fetcher) ([]netip.Addr, bool) {
-	var cands []netip.Addr
-	seen := map[string]bool{}
-	anyOK := false
-	for _, s := range sources {
-		spec, ok := parseSource(s)
-		if !ok {
-			slog.Warn("cfhost: skipping malformed source", "source", s)
-			continue
-		}
-		addrs, err := fetchSource(ctx, spec, f)
-		if err != nil {
-			slog.Warn("cfhost: source failed", "source", s, "error", err.Error())
-			continue
-		}
-		kept := 0
-		for _, a := range addrs {
-			a = a.Unmap()
-			if !a.IsValid() || !publicUnicast(a) {
-				continue
-			}
-			k := a.String()
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			cands = append(cands, a)
-			kept++
-		}
-		if kept == 0 {
-			slog.Warn("cfhost: source yielded no usable addresses", "source", s)
-			continue
-		}
-		anyOK = true
-	}
-	return cands, anyOK
-}
-
-// mergeCandidateSets keeps the longest configured-source prefix that fits
-// after reserving slots for managed addresses not covered by that prefix.
-// DNS addresses already present in the retained prefix stay in their source
-// positions; missing addresses are appended in DNS result order.
-func mergeCandidateSets(configured, managed []netip.Addr, limit int) []netip.Addr {
-	configured = uniquePublicAddresses(configured)
-	managed = uniquePublicAddresses(managed)
-	if limit <= 0 {
-		limit = int(^uint(0) >> 1)
-	}
-	if len(managed) > limit {
-		managed = managed[:limit]
-	}
-
-	managedSet := make(map[netip.Addr]struct{}, len(managed))
-	for _, addr := range managed {
-		managedSet[addr] = struct{}{}
-	}
-
-	prefixLen := 0
-	coveredManaged := 0
-	for prefixLen < len(configured) {
-		_, isManaged := managedSet[configured[prefixLen]]
-		nextCovered := coveredManaged
-		if isManaged {
-			nextCovered++
-		}
-		missingManaged := len(managed) - nextCovered
-		if prefixLen+1+missingManaged > limit {
-			break
-		}
-		prefixLen++
-		coveredManaged = nextCovered
-	}
-
-	merged := append([]netip.Addr(nil), configured[:prefixLen]...)
-	seen := make(map[netip.Addr]struct{}, len(merged)+len(managed))
-	for _, addr := range merged {
-		seen[addr] = struct{}{}
-	}
-	for _, addr := range managed {
-		if _, exists := seen[addr]; exists {
-			continue
-		}
-		merged = append(merged, addr)
-		seen[addr] = struct{}{}
-	}
-	return merged
-}
-
-func uniquePublicAddresses(addrs []netip.Addr) []netip.Addr {
-	seen := make(map[netip.Addr]struct{}, len(addrs))
-	unique := make([]netip.Addr, 0, len(addrs))
-	for _, addr := range addrs {
-		if !addr.IsValid() {
-			continue
-		}
-		addr = addr.Unmap()
-		if !publicUnicast(addr) {
-			continue
-		}
-		if _, exists := seen[addr]; exists {
-			continue
-		}
-		seen[addr] = struct{}{}
-		unique = append(unique, addr)
-	}
-	return unique
-}
-
-// publicUnicast filters loopback, private, link-local, multicast and
-// unspecified addresses.
-func publicUnicast(a netip.Addr) bool {
-	return !(a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() ||
-		a.IsMulticast() || a.IsUnspecified())
-}
-
-func fetchSource(ctx context.Context, spec sourceSpec, f *fetcher) ([]netip.Addr, error) {
-	switch spec.kind {
-	case "pool":
-		return fetchFromPool(ctx, f, spec.url, spec.isp)
-	case "domain":
-		return fetchFromDomain(ctx, f, spec.rest)
-	case "list":
-		return parseIPList(spec.rest), nil
-	case "api":
-		return fetchFromAPI(ctx, f, spec.rest)
-	}
-	return nil, fmt.Errorf("unknown source kind %q", spec.kind)
-}
-
-// fetchFromPool pulls the cfhub-shaped pool feed and returns addresses from
-// published pools whose isp matches (default "national").
 func fetchFromPool(ctx context.Context, f *fetcher, rawURL, wantISP string) ([]netip.Addr, error) {
 	if err := requireHTTPS(rawURL); err != nil {
 		return nil, err
@@ -286,8 +179,6 @@ func fetchFromPool(ctx context.Context, f *fetcher, rawURL, wantISP string) ([]n
 		if !e.Published || e.ISP != wantISP {
 			continue
 		}
-		// Family is classified per address (a pool's ips array may mix
-		// families); the pool-level family field is not trusted.
 		for _, item := range e.IPs {
 			if a, err := netip.ParseAddr(strings.TrimSpace(item.IP)); err == nil {
 				out = append(out, a)
@@ -297,40 +188,31 @@ func fetchFromPool(ctx context.Context, f *fetcher, rawURL, wantISP string) ([]n
 	return out, nil
 }
 
-// fetchFromDomain resolves A records through the system resolver (default
-// net.Resolver, never the daemon itself).
-func fetchFromDomain(ctx context.Context, f *fetcher, domain string) ([]netip.Addr, error) {
-	return f.resolver.LookupNetIP(ctx, "ip4", strings.TrimSuffix(domain, "."))
-}
-
-// fetchFromAPI pulls a generic remote list: one IP per text line, or a JSON
-// array of strings.
-func fetchFromAPI(ctx context.Context, f *fetcher, rawURL string) ([]netip.Addr, error) {
-	if err := requireHTTPS(rawURL); err != nil {
-		return nil, err
+func fetchFromDomains(ctx context.Context, f *fetcher, family int, domains []string) ([]netip.Addr, error) {
+	network := "ip4"
+	if family == 6 {
+		network = "ip6"
 	}
-	body, err := httpGetBody(ctx, f.client, rawURL)
-	if err != nil {
-		return nil, err
+	lookup := f.lookup
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
 	}
-	trimmed := strings.TrimSpace(string(body))
-	if strings.HasPrefix(trimmed, "[") {
-		var items []string
-		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-			return nil, fmt.Errorf("ip list json: %w", err)
+	var out []netip.Addr
+	for _, domain := range domains {
+		addrs, err := lookup(ctx, network, domain)
+		if err != nil {
+			slog.Warn("cfhost: domains source lookup failed", "domain", domain, "family", family, "error", err.Error())
+			continue
 		}
-		var out []netip.Addr
-		for _, s := range items {
-			if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
-				out = append(out, a)
-			}
-		}
-		return out, nil
+		out = append(out, addrs...)
 	}
-	return parseIPList(string(body)), nil
+	return out, nil
 }
 
 func httpGetBody(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
+	if client == nil {
+		client = defaultFetcher.client
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -357,13 +239,33 @@ func requireHTTPS(rawURL string) error {
 	return nil
 }
 
+// parseIPText parses a text source: each line may contain one or more IPs
+// separated by commas/whitespace; content after '#' is a comment.
+func parseIPText(s string) []netip.Addr {
+	var out []netip.Addr
+	for _, line := range strings.Split(s, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		out = append(out, parseIPList(line)...)
+	}
+	return out
+}
+
 // parseIPList parses comma/whitespace/newline separated addresses.
 func parseIPList(s string) []netip.Addr {
 	var out []netip.Addr
-	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' }) {
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+	}) {
 		if a, err := netip.ParseAddr(strings.TrimSpace(part)); err == nil {
 			out = append(out, a)
 		}
 	}
 	return out
+}
+
+func publicUnicast(a netip.Addr) bool {
+	return !(a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() ||
+		a.IsMulticast() || a.IsUnspecified())
 }

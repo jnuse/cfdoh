@@ -1,0 +1,19 @@
+{
+  "schedule": {
+    "mode": "interval",
+    "interval_min": 60
+  },
+  "ipv4": {
+    "sources": []
+  },
+  "ipv6": {
+    "sources": []
+  },
+  "hosts": {
+    "enabled": false,
+    "domains": []
+  },
+  "push": {
+    "enabled": false
+  }
+}

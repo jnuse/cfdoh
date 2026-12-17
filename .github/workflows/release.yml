@@ -34,14 +34,6 @@ jobs:
             goos: linux
             goarch: amd64
             ext: tar.gz
-          - component: cfpush
-            goos: windows
-            goarch: amd64
-            ext: zip
-          - component: cfpush
-            goos: linux
-            goarch: amd64
-            ext: tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -56,13 +48,17 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           LDFLAGS="-s -w -X github.com/jnuse/cfdoh/internal/httpapi.Version=${VERSION}"
-          if [ "${{ matrix.component }}" = "cfhost" ] || [ "${{ matrix.component }}" = "cfpush" ]; then
+          if [ "${{ matrix.component }}" = "cfhost" ]; then
             LDFLAGS="-s -w -X main.version=${VERSION}"
           fi
-          mkdir -p "dist/${{ matrix.component }}_${GITHUB_REF_NAME#v}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          OUT="dist/${{ matrix.component }}_${GITHUB_REF_NAME#v}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          mkdir -p "$OUT"
           go build -trimpath -ldflags "$LDFLAGS" \
-            -o "dist/${{ matrix.component }}_${GITHUB_REF_NAME#v}_${{ matrix.goos }}_${{ matrix.goarch }}/${{ matrix.component }}${{ matrix.goos == 'windows' && '.exe' || '' }}" \
+            -o "$OUT/${{ matrix.component }}${{ matrix.goos == 'windows' && '.exe' || '' }}" \
             ./cmd/${{ matrix.component }}
+          if [ "${{ matrix.component }}" = "cfhost" ]; then
+            cp deploy/cfhost-config.json "$OUT/config.json"
+          fi
       - name: Package
         run: |
           NAME="${{ matrix.component }}_${GITHUB_REF_NAME#v}_${{ matrix.goos }}_${{ matrix.goarch }}"

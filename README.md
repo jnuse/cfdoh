@@ -1,11 +1,11 @@
 # cfdoh
 
 Self-hosted DoH resolver with Cloudflare IP optimization and ECH injection,
-plus a Windows client daemon that pins your domains to the fastest verified
-address. Go 复刻 [edge-smart-doh](refer/edge-smart-doh) 的行为基线, 单静态二进制, 无外部运行时依赖.
+plus a client daemon that pins your domains to source-filtered verified
+addresses and can push them to a remote cfdoh. Go 复刻 [edge-smart-doh](refer/edge-smart-doh) 的行为基线, 单静态二进制, 无外部运行时依赖.
 
 - **cfdoh** (服务端): RFC 8484 DoH 端点, 应答缓存与预取, Cloudflare 优选池改写, ECH 注入, h3 门控, 运营商/专属/自学习多层池, 规则引擎, admin API.
-- **cfhost** (客户端): 拉取候选 → 本机 TLS 握手测速 → 滞回选优 → 维护 hosts 标记区块; Windows 原生服务.
+- **cfhost** (客户端): 按 IPv4/IPv6 分别从 file/pool/domains/list 来源筛选 IP → 按调度写入 hosts 标记区块和/或推送到远程 cfdoh; Windows 原生服务.
 
 ## 快速开始 (compose 部署)
 
@@ -28,32 +28,46 @@ python3 -m unittest discover -s test/live -v   # 外网经代理时: E2E_HTTPS_P
 
 ## 快速开始 (cfhost 安装, Windows)
 
-1. 下载 `cfhost_<ver>_windows_amd64.zip`, 解压后以管理员运行:
+1. 下载 `cfhost_<ver>_windows_amd64.zip`, 解压得到 `cfhost.exe` 与 `config.json`, 以管理员运行:
 
 ```powershell
 cfhost install      # 安装原生服务 (自启)
 cfhost start
-cfhost status       # 当前在用地址 / 上轮测速摘要 / 下次刷新
+cfhost status       # 当前在用地址 / 上轮摘要 / 下次执行时间
+cfhost reload       # 重载 config.json (不立即执行, 按新调度重算下次)
+cfhost push         # 按配置立即拉取筛选并推送到远程 cfdoh (不写 hosts)
 ```
 
-2. 配置文件 `cfhost.json` 放在 cfhost.exe 同目录 (可携式布局; 状态/锁/日志
-   也在该目录, 或 `CFHOST_CONFIG` 指定):
+2. 配置文件 `config.json` 与 cfhost.exe 同目录 (状态/锁/日志/快照也在该目录):
 
 ```json
 {
-  "managed_domains": ["doh.example.com"],
-  "DNS1": "https://dns.alidns.com/dns-query",
-  "DNS2": "https://cloudflare-dns.com/dns-query",
-  "sources": ["pool:https://cfhub.1molchuan.top/api/v1/pools#national", "domain:cf.090227.xyz"],
-  "https": ["sxsy33.com"]
+  "schedule": { "mode": "interval", "interval_min": 60 },
+  "ipv4": {
+    "sources": [
+      { "type": "pool", "url": "https://cfhub.1molchuan.top/api/v1/pools", "isp": "national", "limit": 4 },
+      { "type": "file", "path": "ips-v4.txt", "limit": 2 }
+    ]
+  },
+  "ipv6": { "sources": [] },
+  "hosts": { "enabled": true, "domains": ["doh.example.com"] },
+  "push": {
+    "enabled": false,
+    "url": "https://your-cfdoh/admin/preferred",
+    "token": "...",
+    "source": "cfhost",
+    "ttl": 86400,
+    "isps": ["national"]
+  }
 }
 ```
 
-- `DNS1` 和 `DNS2` 是可选的 HTTPS DoH 端点, 分别为管辖域名 A/AAAA 查询的首选和备用. 未配置时分别使用阿里公共 DNS 和 Cloudflare DNS; 端点应支持 RFC 8484 GET wireformat.
-- `https` 是可选的待验证域名数组. 测速通过后, 逐个使用候选 IP 直连域名首页; 连接或证书校验失败、HTTP 4xx/5xx 或响应包含 `error code: 1034` 时淘汰该 IP. 接受 2xx/3xx, 不跟随重定向; 此检查独立于 `http_verify`.
-- 只维护 hosts 内 `# BEGIN cfhost` .. `# END cfhost` 区块, 区块外内容逐字节保留; 地址未变化不重写.
+- 来源类型: `file` (相对 config.json 目录的 IP 列表文件), `pool` (cfhub 池 API), `domains` (系统解析器查询 A/AAAA), `list` (配置内 IP 数组); 每项必填 `limit`, 取该来源当前地址族前 `limit` 个公网单播地址, 跨来源首见去重保序.
+- 调度 `mode`: `interval` 配 `interval_min` (1–1440); `times` 配 `times: ["08:00", "20:00"]` 每日固定时间点执行.
+- `hosts.enabled` 控制写入 hosts; 只维护 `# BEGIN cfhost` .. `# END cfhost` 区块, 区块外字节保留; 写前快照到 `hosts.snapshot`(.1), 列表未变化不重写; hosts 路径固定系统 hosts 路径.
+- `push.enabled` 控制推送到远程 cfdoh; `push.isps` 中每个名字映射到 `isp:<name>` scope, 每个 scope 一次 POST; 调度轮和 `cfhost push` 共用同一筛选结果; `push.enabled=false` 时手动 `push` 报错非零退出.
+- 两族合计 0 个 IP 时本轮不写 hosts、不推送; 单族有 IP 则只处理有地址的族.
 - 安全软件若拦截 hosts 修改需放行 cfhost; 本机代理客户端若分流 DoH 域名需与 hosts 钉住共存, 注意关闭代理对该域名的远程解析.
-- 手动跑一轮: `cfhost run-once`.
 
 Linux 客户端用 `deploy/cfhost.service`.
 

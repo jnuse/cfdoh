@@ -13,8 +13,9 @@ import (
 )
 
 // State persistence and the single-instance lock. The state file records the
-// addresses in use, the last sweep summary and the fallback candidate list.
-// A corrupt state file is treated as an empty state (never blocks startup).
+// addresses currently written to hosts, the last pass summary, the next
+// scheduled run and log health. A corrupt state file is treated as an empty
+// state (never blocks startup).
 
 // lockGracePeriod is how long a contender waits for a concurrently starting
 // creator to write its PID before treating an empty lock file as abandoned.
@@ -32,8 +33,6 @@ type clientState struct {
 	CurrentV6s  []string `json:"current_v6s,omitempty"`
 	LastSummary string   `json:"last_summary"`
 	NextRun     int64    `json:"next_run"`
-	FailStreak  int      `json:"fail_streak"`
-	Candidates  []string `json:"candidates"`
 	LogNote     string   `json:"log_note,omitempty"` // file-log health of the last writing process
 }
 

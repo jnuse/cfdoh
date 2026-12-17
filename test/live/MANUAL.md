@@ -41,39 +41,42 @@
 ## C 系列 — cfhost 客户端用户
 
 前置 C0: 从 release 产物解压 cfhost (Windows 为 `cfhost_<ver>_windows_amd64.zip`),
-配置文件 `cfhost.json` 放在可执行文件同目录 (默认布局; 状态/锁/日志同目录),
-已填管辖域名 (Cloudflare 代理域名, 含 DoH 域名) 与候选源 (≥ 1),
-代理客户端 (如有) 已放行候选源域名.
+包内应有 `cfhost.exe` 与 `config.json`; 编辑 `config.json` (按 IPv4/IPv6 配置
+file/pool/domains/list 来源与 limit, 设置 schedule、hosts 与 push 开关), 放在
+可执行文件同目录; 代理客户端 (如有) 已放行候选源域名.
 
 - [ ] C1 安装服务化 (F-026 AC1)
   步骤: 管理员运行 `cfhost install && cfhost start`; 重启系统.
-  预期: 服务自启并完成一轮拉取-测速-hosts 刷新
-  (事件查看器/服务列表可见运行状态, hosts 区块已有条目).
-- [ ] C2 hosts 区块 (F-025)
-  步骤: 打开 hosts 文件, 确认 `# BEGIN cfhost` 至 `# END cfhost` 区块
-  内每域名一行指向当前最优地址; 区块外预置的手动条目保持原样.
-  预期: 区块内域名齐全且地址一致; 区块外内容逐字节未变.
-- [ ] C3 实际访问 (F-023/F-024)
-  步骤: 浏览器访问任一管辖域名, DevTools Network 查看 Remote Address.
-  预期: Remote Address 为 hosts 钉住的地址; 站点正常打开 (证书有效).
-- [ ] C4 自动选优不抖动 (F-024)
-  步骤: 长期观察 (≥ 数小时) `cfhost status` 输出.
-  预期: 地址随线路质量切换但滞回抑制频繁跳变; status 含当前在用地址,
-  上轮测速摘要, 下次刷新时间.
-- [ ] C5 常驻行为 (F-026)
+  预期: 服务自启并按调度执行首轮 (interval 模式立即执行): hosts 区块写入
+  筛选后的地址 (若 hosts.enabled), push 推送 (若 push.enabled).
+- [ ] C2 hosts 区块与快照 (F-025)
+  步骤: 打开 hosts 文件, 确认 `# BEGIN cfhost` 至 `# END cfhost` 区块按最终
+  地址顺序每地址 × 每域名写入每行; 区块外预置手动条目保持原样; 检查状态
+  目录 hosts.snapshot 与 .1.
+  预期: 区块内容/顺序正确, 无地址的族不写行; 区块外内容逐字节未变; 写前
+  快照存在且为原 hosts 字节.
+- [ ] C3 实际访问 (F-023/F-025)
+  步骤: 浏览器访问任一 hosts.domains 域名, DevTools Network 查看 Remote Address.
+  预期: Remote Address 为 hosts 钉住的筛选后地址; 站点正常打开.
+- [ ] C4 调度与 reload (F-024/F-026)
+  步骤: 修改 config.json 的 schedule (interval 或 times 列表) 后运行
+  `cfhost reload`; 观察 `cfhost status` 的 next run 与下轮日志.
+  预期: 合法配置生效且按新调度重算下次时间 (不立即执行); 非法配置 reload
+  非零退出且旧配置继续运行; times 每日到列表时间点执行.
+- [ ] C5 手动 push 与开关 (F-031)
+  步骤: 配置 push (url/token/isps/cfhub) 后运行 `cfhost push`; 验证 disabled 路径.
+  预期: 两个族筛选结果按每个 isp:<name> scope 各 POST 一次, source/ttl/cfhub
+  正确; 不写 hosts; push.enabled=false 时非零退出; 服务端拒绝原因透出.
+- [ ] C6 常驻行为 (F-026)
   步骤: 结束 cfhost 进程后观察服务自动恢复; 运行期间再启动第二实例;
   长期观察日志目录.
-  预期: 崩溃/重启后自动恢复; 第二实例检测到锁后退出, 不并发写 hosts;
-  日志按轮转策略滚动, 不撑满磁盘.
-- [ ] C6 卸载干净 (F-026)
+  预期: 崩溃/重启后自动恢复; 第二实例检测到锁后退出; 日志轮转不撑满磁盘.
+- [ ] C7 卸载干净 (F-026)
   步骤: 管理员运行 `cfhost stop && cfhost uninstall`; 检查服务列表与 hosts.
-  预期: 服务条目移除; hosts 的 cfhost 区块清除; 系统解析恢复原状.
-- [ ] C7 已知冲突 (F-026 安装文档两项要求)
-  步骤: 在装有杀毒软件的机器上完成 C1-C3; 在代理客户端开启分流
-  (管辖域名走代理) 的场景下访问管辖域名.
-  预期: 杀毒软件放行 hosts 修改 (或已按文档加白); 分流场景下站点仍正常
-  (hosts 钉住的直连地址可被代理规则兼容).
-- [ ] C8 隐私 (F-023/F-024)
-  步骤: 防火墙出站监控 cfhost 进程; 打开状态文件查看内容.
-  预期: 默认仅连接配置的候选源 (可选上报关闭时无其他外联);
-  状态文件只含本机测速结论, 不含其他数据.
+  预期: 服务条目移除; hosts 的 cfhost 区块按操作习惯保留/手动处理 (卸载不
+  自动重写 hosts); 系统 ACL 授权回收.
+- [ ] C8 已知冲突与隐私 (F-026/F-031)
+  步骤: 在装有杀毒软件的机器上完成 C1-C3; 在代理客户端开启分流场景访问
+  管辖域名; 防火墙监控 cfhost 进程与状态文件.
+  预期: 杀毒软件放行 hosts 修改; 分流场景站点仍正常; 默认仅连接配置的来源;
+  push 开启时仅向配置的 cfdoh 上报筛选后的地址; 状态文件不含其他数据.

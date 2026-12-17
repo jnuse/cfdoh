@@ -47,15 +47,11 @@ func icacls(args ...string) error {
 	return nil
 }
 
-// hostsGrantPath resolves the hosts file the installed daemon will
-// maintain: the configured one when a config is loadable, the default
-// otherwise. The install-time write grant must match the runtime path or
-// the service would start unable to write its hosts file.
+// hostsGrantPath resolves the fixed system hosts file the installed daemon
+// will maintain (test-only env overrides are not normally present for the
+// service install). The write grant must match the runtime path.
 func hostsGrantPath() string {
-	if cfg, err := LoadConfig(); err == nil && cfg.HostsPath != "" {
-		return cfg.HostsPath
-	}
-	return defaultHostsPath()
+	return resolveHostsPath()
 }
 
 type windowsService struct{}
@@ -86,7 +82,7 @@ func (windowsService) install() error {
 	}
 	s, err = m.CreateService(serviceName, exe, mgr.Config{
 		DisplayName:      serviceDisplayName,
-		Description:      "cfdoh client daemon: latency probing and hosts maintenance",
+		Description:      "cfdoh client daemon: source-filtered hosts maintenance and pool push",
 		StartType:        mgr.StartAutomatic,
 		DelayedAutoStart: true,
 		ServiceStartName: serviceAccount,
@@ -229,7 +225,7 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, chan
 		case c := <-r:
 			switch c.Cmd {
 			case svc.Stop, svc.Shutdown:
-				// The pass in flight may be mid-probe; tell the SCM how long a
+				// The pass in flight may be mid-fetch; tell the SCM how long a
 				// clean stop may take instead of letting it assume a hang.
 				changes <- svc.Status{State: svc.StopPending, WaitHint: stopWaitHintMs}
 				cancel()

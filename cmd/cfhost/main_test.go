@@ -19,8 +19,9 @@ func TestDaemonInvocation(t *testing.T) {
 		{"uninstall"},
 		{"start"},
 		{"stop"},
-		{"run-once"},
 		{"status"},
+		{"push"},
+		{"reload"},
 		{"--version"},
 		{"unknown"},
 	} {

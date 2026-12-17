@@ -19,6 +19,7 @@ import ssl
 import subprocess
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -358,36 +359,30 @@ class Instance:
 
 # ---------------------------------------------------------------- cfhost
 
-def cfhost_env(workdir, sources=None, managed_domains=None, config=None,
-               extra=None):
-    """cfhost 子进程环境模板 (批 5, F-023 至 F-027).
+def cfhost_env(workdir, config=None, extra=None):
+    """cfhost 子进程环境模板 (F-023 至 F-027/F-031).
 
-    - config 为 None 时写一份 "{}" 到 workdir/cfhost.json 并指向它: 隔离
-      宿主默认配置路径 (UserConfigDir/cfdoh/cfhost.json), 且空对象不覆盖
-      任何 env 值 (fileConfig 零值即 "未设置");
-    - hosts 与状态文件固定落在 workdir 沙箱 (state 子目录同时承载
-      cfhost.lock 与 cfhost.log);
-    - sources / managed_domains 为 None 时不注入对应 env (留给配置文件通道);
-    - 测速提速项 (TIMEOUT_MS/ROUNDS) 不在此默认注入: F-027 最小配置用例
-      语义上要求默认值, 由需要的用例经 extra 传入.
+    - config 为 dict 时写入 workdir/config.json; 为路径时直接使用; None 时
+      写空对象配置;
+    - CFHOST_CONFIG/CFHOST_HOSTS_PATH/CFHOST_STATE_PATH 仅作测试隔离路径覆盖,
+      不是用户配置字段;
+    - hosts 与状态/锁/日志落在 workdir 沙箱.
     """
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     if config is None:
-        config = workdir / "cfhost.json"
-        config.write_text("{}\n")
+        config = {}
+    if isinstance(config, dict):
+        path = workdir / "config.json"
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        config = path
+    elif not isinstance(config, Path):
+        config = Path(config)
     env = {
         "CFHOST_CONFIG": str(config),
         "CFHOST_HOSTS_PATH": str(workdir / "hosts"),
         "CFHOST_STATE_PATH": str(workdir / "state" / "cfhost-state.json"),
     }
-    if sources is not None:
-        env["CFHOST_SOURCES"] = ";".join(sources)
-    if managed_domains is not None:
-        domains = managed_domains if isinstance(managed_domains,
-                                                (list, tuple)) \
-            else [managed_domains]
-        env["CFHOST_MANAGED_DOMAINS"] = ",".join(domains)
     if extra:
         env.update(extra)
     return env
@@ -406,12 +401,73 @@ def cfhost_lock_path(env):
     return Path(env["CFHOST_STATE_PATH"]).with_name("cfhost.lock")
 
 
+class PushRecorder:
+    """本地 HTTP 接收器: 记录 cfhost push 的 POST body 与 Authorization."""
+
+    def __init__(self, fail_scopes=()):
+        self.requests = []
+        self.fail_scopes = set(fail_scopes)
+        self._lock = threading.Lock()
+        recorder = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    body = {}
+                with recorder._lock:
+                    recorder.requests.append({
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": body,
+                    })
+                scope = body.get("scope", "")
+                if scope in recorder.fail_scopes:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"rejected scope")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.url = "http://127.0.0.1:%d/admin/preferred" % self.port
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def bodies(self):
+        with self._lock:
+            return [r["body"] for r in self.requests]
+
+    def count(self):
+        with self._lock:
+            return len(self.requests)
+
+
 class CfhostProc:
     """一个被测 cfhost 进程: 一次性子命令 run() 或常驻模式 start()/stop().
 
     进程级编排范本同 Instance: 构建走 build_bin("cfhost"), 环境走
     child_env (剥代理 + SSL_CERT_FILE 注入 fixtures CA, cfhost 拉取受控
-    https 源与 probe TLS 校验复用同一信任根).
+    https 池源复用同一信任根).
     """
 
     def __init__(self, name, env, workdir, args=()):

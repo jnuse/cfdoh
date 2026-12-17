@@ -53,15 +53,21 @@ func dispatch(name string) {
 		exit(cfhost.Start())
 	case "stop":
 		exit(cfhost.Stop())
-	case "run-once":
+	case "status":
+		fmt.Print(cfhost.Status())
+		return
+	case "reload":
+		if err := cfhost.RequestReload(); err != nil {
+			exit(err)
+		}
+		fmt.Println("cfhost: reload requested")
+		return
+	case "push":
 		cfg, err := cfhost.LoadConfig()
 		if err != nil {
 			exit(err)
 		}
-		exit(cfhost.RunOnceLocked(context.Background(), cfg))
-	case "status":
-		fmt.Print(cfhost.Status())
-		return
+		exit(cfhost.Push(context.Background(), cfg))
 	case "--version", "-v":
 		fmt.Println(version)
 		return
@@ -88,12 +94,13 @@ func usage() {
 
   (no args)    run the daemon loop
   run          run the daemon loop (how the installed Windows service starts it)
-  run-once     run one fetch/probe/hosts cycle and exit
+  push         fetch/filter addresses and push them to the configured cfdoh pools
+  reload       ask the running service to reload config.json
   install      install the Windows service
   uninstall    remove the Windows service
   start        start the installed service
   stop         stop the installed service
-  status       show the current address, last summary and next refresh
+  status       show the current addresses, last summary and next run
   --version    print the version
 `)
 }

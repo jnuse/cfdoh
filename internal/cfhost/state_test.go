@@ -13,10 +13,10 @@ func TestStateRoundTrip(t *testing.T) {
 	st := clientState{
 		CurrentV4:   "1.2.3.4",
 		CurrentV6:   "2606:4700::1",
-		LastSummary: "tested=10 ok=8 best_v4=1.2.3.4 42ms",
+		CurrentV4s:  []string{"1.2.3.4", "5.6.7.8"},
+		CurrentV6s:  []string{"2606:4700::1"},
+		LastSummary: "v4=2 v6=1 hosts=written push=push-ok",
 		NextRun:     1730000000,
-		FailStreak:  2,
-		Candidates:  []string{"1.2.3.4", "5.6.7.8"},
 	}
 	if err := saveState(path, st); err != nil {
 		t.Fatal(err)
@@ -27,7 +27,7 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	if got.CurrentV4 != st.CurrentV4 || got.CurrentV6 != st.CurrentV6 ||
 		got.LastSummary != st.LastSummary || got.NextRun != st.NextRun ||
-		got.FailStreak != st.FailStreak || len(got.Candidates) != 2 {
+		len(got.CurrentV4s) != 2 || len(got.CurrentV6s) != 1 {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
 }
@@ -44,7 +44,7 @@ func TestLoadStateMissingAndCorrupt(t *testing.T) {
 	if !found {
 		t.Fatal("corrupt file still counts as found")
 	}
-	if st.CurrentV4 != "" || st.Candidates != nil {
+	if st.CurrentV4 != "" || st.CurrentV4s != nil {
 		t.Fatalf("corrupt file must decode to empty state: %+v", st)
 	}
 }

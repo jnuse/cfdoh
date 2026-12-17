@@ -33,6 +33,7 @@ class F029DeliveryTest(unittest.TestCase):
             "deploy/env.example",
             "deploy/cfdoh.service",
             "deploy/cfhost.service",
+            "deploy/cfhost-config.json",
             "deploy/nginx.sample.conf",
             ".github/workflows/ci.yml",
             ".github/workflows/release.yml",

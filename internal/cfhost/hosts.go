@@ -70,11 +70,10 @@ func snapshotHosts(snapshotPath string, data []byte) error {
 }
 
 // renderBlock builds the managed block. Each family renders one line per
-// (address, domain) pair, grouped by address in list order (the head first):
-// the per-domain line order in the file is exactly the attempt order the
-// OS resolver returns, so the head stays the primary and the spares follow.
-// A one-element list renders byte-identically to the old single-address form.
-func renderBlock(domains []string, v4s, v6s []netip.Addr, hasV6 bool) []byte {
+// (address, domain) pair, grouped by address in list order, IPv4 then IPv6.
+// A family without addresses contributes no lines; an empty block is never
+// written because callers skip the update when the final list is empty.
+func renderBlock(domains []string, v4s, v6s []netip.Addr) []byte {
 	var b bytes.Buffer
 	b.WriteString(hostsBegin)
 	b.WriteByte('\n')
@@ -83,11 +82,9 @@ func renderBlock(domains []string, v4s, v6s []netip.Addr, hasV6 bool) []byte {
 			fmt.Fprintf(&b, "%s %s\n", ip.String(), d)
 		}
 	}
-	if hasV6 {
-		for _, ip := range v6s {
-			for _, d := range domains {
-				fmt.Fprintf(&b, "%s %s\n", ip.String(), d)
-			}
+	for _, ip := range v6s {
+		for _, d := range domains {
+			fmt.Fprintf(&b, "%s %s\n", ip.String(), d)
 		}
 	}
 	b.WriteString(hostsEnd)
@@ -149,7 +146,7 @@ func spliceBlock(data, block []byte) ([]byte, bool) {
 // written. Every transient failure — read, snapshot, or the in-place write
 // (e.g. an antivirus briefly holding hosts) — returns errHostsSkipped so
 // the caller treats the round as skipped and the daemon stays alive.
-func updateHosts(path, snapshotPath string, domains []string, v4s, v6s []netip.Addr, hasV6 bool) (bool, error) {
+func updateHosts(path, snapshotPath string, domains []string, v4s, v6s []netip.Addr) (bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		// Transient read failure (e.g. antivirus briefly locking hosts on
@@ -157,7 +154,7 @@ func updateHosts(path, snapshotPath string, domains []string, v4s, v6s []netip.A
 		slog.Warn("cfhost: hosts read failed, skipping hosts update this round", "error", err.Error())
 		return false, errHostsSkipped
 	}
-	content, changed := spliceBlock(data, renderBlock(domains, v4s, v6s, hasV6))
+	content, changed := spliceBlock(data, renderBlock(domains, v4s, v6s))
 	if !changed {
 		return false, nil
 	}
